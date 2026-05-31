@@ -38,10 +38,9 @@ UPGRADE_COUNT = 5
 
 # 実行時のデフォルト設定
 DEFAULT_MAX_PULLS = 1000
-DEFAULT_OUTPUT_PATH = "star4_probability_curve.png"
 
 State = Tuple[int, int, int]
-Curve = List[Tuple[int, float]]
+Curve = List[Tuple[int, float, float]]
 
 
 def validate_probabilities() -> None:
@@ -119,16 +118,27 @@ def apply_card(state: State, card_tier: int) -> Tuple[State, bool]:
     return normalize_state(star1, star2, star3)
 
 
-def calculate_star4_probability_curve(max_pulls: int) -> Curve:
+def validate_initial_count(value: int, name: str) -> None:
+    """初期所持数が妥当か確認する。"""
+    if value < 0:
+        raise ValueError(f"{name}は0以上で指定してください。")
+
+
+def calculate_star4_probability_curve(max_pulls: int, initial_state: State) -> Curve:
     """
-    X回引いたときに星4を1枚以上作れる累積確率(%)を返す。
+    X回引いたときに星4を1枚以上作れる累積確率(%)と、
+    星3を1枚以上獲得できる累積確率(%)を返す。
 
     DPで「未達成状態の確率質量」を更新し続けることで厳密に計算する。
     """
     if max_pulls <= 0:
         raise ValueError("max_pullsは1以上で指定してください。")
 
-    states: Dict[State, float] = {(0, 0, 0): 1.0}
+    normalized_initial_state, initial_success = normalize_state(*initial_state)
+    if initial_success:
+        return [(pull_count, 100.0, 100.0) for pull_count in range(1, max_pulls + 1)]
+
+    states: Dict[State, float] = {normalized_initial_state: 1.0}
     success_probability = 0.0
     curve: Curve = []
 
@@ -149,39 +159,53 @@ def calculate_star4_probability_curve(max_pulls: int) -> Curve:
                     next_states[next_state] += branch_prob
 
         states = dict(next_states)
-        curve.append((pull_count, success_probability * 100.0))
+        star3_probability = success_probability + sum(
+            state_prob for (_, _, star3), state_prob in states.items() if star3 > 0
+        )
+        curve.append(
+            (
+                pull_count,
+                success_probability * 100.0,
+                star3_probability * 100.0,
+            )
+        )
 
     return curve
 
 
-def find_required_pulls(curve: Curve, target_percent: float) -> int | None:
+def find_required_pulls(curve: Curve, target_percent: float, value_index: int) -> int | None:
     """指定確率以上に到達する最小ガチャ回数を返す。"""
-    for pulls, probability in curve:
+    for row in curve:
+        pulls = row[0]
+        probability = row[value_index]
         if probability >= target_percent:
             return pulls
     return None
 
 
-def plot_curve(curve: Curve, output_path: str) -> None:
-    """x-yグラフを画像として保存する。"""
-    import matplotlib
-
-    matplotlib.use("Agg")
+def plot_curve(curve: Curve, output_path: str | None = None) -> None:
+    """x-yグラフを表示し、指定があれば画像として保存する。"""
     import matplotlib.pyplot as plt
 
-    x_values = [x for x, _ in curve]
-    y_values = [y for _, y in curve]
+    x_values = [x for x, _, _ in curve]
+    star4_values = [star4 for _, star4, _ in curve]
+    star3_values = [star3 for _, _, star3 in curve]
 
     plt.figure(figsize=(10, 6))
-    plt.plot(x_values, y_values, linewidth=2)
-    plt.title("Probability of Obtaining >=1 Star4 vs Pull Count")
+    plt.plot(x_values, star4_values, linewidth=2, label=">=1 Star4")
+    plt.plot(x_values, star3_values, linewidth=2, label=">=1 Star3")
+    plt.title("Probability vs Pull Count")
     plt.xlabel("Pull Count")
     plt.ylabel("Probability (%)")
     plt.ylim(0, 100)
     plt.grid(True, linestyle="--", alpha=0.5)
+    plt.legend()
     plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
-    plt.close()
+
+    if output_path:
+        plt.savefig(output_path, dpi=150)
+
+    plt.show()
 
 
 def main() -> None:
@@ -196,26 +220,60 @@ def main() -> None:
     )
     parser.add_argument(
         "--output",
-        default=DEFAULT_OUTPUT_PATH,
-        help=f"出力グラフ画像パス (default: {DEFAULT_OUTPUT_PATH})",
+        help="出力グラフ画像パス。指定した場合のみ画像を保存します。",
+    )
+    parser.add_argument(
+        "--initial-star1",
+        type=int,
+        default=0,
+        help="計算開始時点で所持している星1対象カード枚数 (default: 0)",
+    )
+    parser.add_argument(
+        "--initial-star2",
+        type=int,
+        default=0,
+        help="計算開始時点で所持している星2対象カード枚数 (default: 0)",
+    )
+    parser.add_argument(
+        "--initial-star3",
+        type=int,
+        default=0,
+        help="計算開始時点で所持している星3対象カード枚数 (default: 0)",
     )
     args = parser.parse_args()
 
     validate_probabilities()
-    curve = calculate_star4_probability_curve(args.max_pulls)
-    plot_curve(curve, args.output)
+    validate_initial_count(args.initial_star1, "--initial-star1")
+    validate_initial_count(args.initial_star2, "--initial-star2")
+    validate_initial_count(args.initial_star3, "--initial-star3")
 
-    print(f"グラフを出力しました: {args.output}")
+    initial_state = (args.initial_star1, args.initial_star2, args.initial_star3)
+    curve = calculate_star4_probability_curve(args.max_pulls, initial_state)
 
     for target in (50.0, 90.0, 95.0, 99.0):
-        required = find_required_pulls(curve, target)
+        required = find_required_pulls(curve, target, 1)
         if required is None:
             print(
-                f"{target:.1f}%に到達するには、"
+                f"星4 {target:.1f}%に到達するには、"
                 f"{args.max_pulls}回を超えるガチャが必要です。"
             )
         else:
-            print(f"{target:.1f}%到達に必要な最小回数: {required}回")
+            print(f"星4 {target:.1f}%到達に必要な最小回数: {required}回")
+
+    for target in (50.0, 90.0, 95.0, 99.0):
+        required = find_required_pulls(curve, target, 2)
+        if required is None:
+            print(
+                f"星3 {target:.1f}%に到達するには、"
+                f"{args.max_pulls}回を超えるガチャが必要です。"
+            )
+        else:
+            print(f"星3 {target:.1f}%到達に必要な最小回数: {required}回")
+
+    if args.output:
+        print(f"グラフを出力しました: {args.output}")
+
+    plot_curve(curve, args.output)
 
 
 if __name__ == "__main__":
